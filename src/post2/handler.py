@@ -19,6 +19,7 @@ import time
 from urllib.parse import urljoin
 
 import requests as stdlib_requests
+from selenium.common.exceptions import NoSuchShadowRootException, StaleElementReferenceException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 
@@ -274,6 +275,12 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
 
     try:
         driver = utils.get_webdriver(None)
+        blocked_urls = verification.get("blocked_urls") or []
+        if blocked_urls:
+            # Browser-local filtering, supplied by the caller. Do not change
+            # DNS or bake site-specific advertising rules into the service.
+            driver.execute_cdp_cmd("Network.enable", {})
+            driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": blocked_urls})
         driver.get(base_url)
         token = _wait_for_turnstile_token(driver, site_key)
 
@@ -396,10 +403,7 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
                     "window.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));"
                 )
 
-        frames = driver.find_elements(
-            By.CSS_SELECTOR,
-            'iframe[src*="challenges.cloudflare.com"], iframe[title*="Cloudflare"]',
-        )
+        frames = _find_turnstile_frames(driver)
         for frame in frames:
             frame_id = getattr(frame, "id", str(frame))
             if frame_id in clicked_frames:
@@ -411,7 +415,13 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
                     checkboxes[0].click()
                 else:
                     driver.switch_to.default_content()
-                    ActionChains(driver).move_to_element(frame).click().perform()
+                    # The checkbox can itself be inside a closed shadow root.
+                    # Click its position near the frame's left edge rather
+                    # than the frame centre (which is only label text).
+                    checkbox_offset = 30 - frame.size["width"] / 2
+                    ActionChains(driver).move_to_element_with_offset(
+                        frame, checkbox_offset, 0
+                    ).click().perform()
                 clicked_frames.add(frame_id)
             except Exception:
                 logging.debug("[post2] Turnstile frame click failed", exc_info=True)
@@ -421,6 +431,20 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
         time.sleep(1)
 
     raise TimeoutError("Timed out waiting for a Turnstile verification token")
+
+
+def _find_turnstile_frames(driver) -> list:
+    """Find both legacy iframes and the widget's shadow-root iframe."""
+    selector = 'iframe[src*="challenges.cloudflare.com"], iframe[title*="Cloudflare"]'
+    frames = driver.find_elements(By.CSS_SELECTOR, selector)
+    # Modern Turnstile inserts its iframe into a closed shadow root. Normal
+    # document selectors cannot see it, but WebDriver's shadow-root API can.
+    for host in driver.find_elements(By.CSS_SELECTOR, "#flaresolverr-turnstile div"):
+        try:
+            frames.extend(host.shadow_root.find_elements(By.CSS_SELECTOR, selector))
+        except (NoSuchShadowRootException, StaleElementReferenceException):
+            continue
+    return frames
 
 
 def _merge_response_cookies(cookies: list, response_cookies) -> list:

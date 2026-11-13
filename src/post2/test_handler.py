@@ -1,6 +1,10 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, call, patch
+
+from requests.cookies import RequestsCookieJar
+from selenium.common.exceptions import NoSuchShadowRootException
+from selenium.webdriver.common.by import By
 
 from dtos import V1RequestBase
 from post2 import handler
@@ -95,6 +99,77 @@ class RequestPost2VerificationTests(unittest.TestCase):
 
         self.assertEqual({cookie["name"] for cookie in result}, {"cf_clearance", "tdl_pass"})
         self.assertEqual(next(cookie for cookie in result if cookie["name"] == "tdl_pass")["value"], "verified")
+
+    def test_finds_shadow_root_and_legacy_frames(self):
+        driver = Mock()
+        legacy_frame = Mock()
+        shadow_frame = Mock()
+        plain_host = Mock()
+        type(plain_host).shadow_root = PropertyMock(side_effect=NoSuchShadowRootException())
+        shadow_host = Mock()
+        shadow_host.shadow_root.find_elements.return_value = [shadow_frame]
+        driver.find_elements.side_effect = [[legacy_frame], [plain_host, shadow_host]]
+
+        self.assertEqual(handler._find_turnstile_frames(driver), [legacy_frame, shadow_frame])
+        self.assertEqual(driver.find_elements.call_args.args, (
+            By.CSS_SELECTOR, "#flaresolverr-turnstile div"
+        ))
+
+    @patch.object(handler.time, "sleep")
+    @patch.object(handler, "ActionChains")
+    @patch.object(handler, "_find_turnstile_frames")
+    def test_clicks_checkbox_position_when_checkbox_dom_is_hidden(
+        self, find_frames, action_chains, sleep
+    ):
+        driver = Mock()
+        driver.execute_script.side_effect = [None, True, True, "verified-token"]
+        driver.find_elements.return_value = []
+        frame = Mock(id="shadow-frame", size={"width": 300})
+        find_frames.return_value = [frame]
+        actions = action_chains.return_value
+        actions.move_to_element_with_offset.return_value = actions
+        actions.click.return_value = actions
+
+        self.assertEqual(handler._wait_for_turnstile_token(driver, "caller-key"), "verified-token")
+        actions.move_to_element_with_offset.assert_called_once_with(frame, -120, 0)
+        self.assertEqual(driver.execute_script.call_args_list[2].args[1], "caller-key")
+
+    @patch.object(handler.db, "put")
+    @patch.object(handler.stdlib_requests, "post")
+    @patch.object(handler.utils, "get_user_agent", return_value="browser-agent")
+    @patch.object(handler, "_wait_for_turnstile_token", return_value="fresh-token")
+    @patch.object(handler.utils, "get_webdriver")
+    def test_verification_filters_only_caller_supplied_urls(
+        self, get_webdriver, get_token, get_user_agent, post, db_put
+    ):
+        driver = get_webdriver.return_value
+        driver.get_cookies.return_value = [{"name": "clearance", "value": "clear"}]
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"verified": True}
+        post.return_value.cookies = RequestsCookieJar()
+        post.return_value.cookies.set("pass", "fresh", path="/api")
+
+        recipe = {
+            "endpoint": "session/check", "site_key": "caller-key",
+            "token_field": "challenge_token", "success_field": "verified",
+            "body": {"purpose": "download"},
+            "blocked_urls": ["*://ads.example/*"],
+        }
+        session = handler._verify_and_cache("https://protected.example/", recipe)
+
+        driver.assert_has_calls([
+            call.execute_cdp_cmd("Network.enable", {}),
+            call.execute_cdp_cmd("Network.setBlockedURLs", {"urls": recipe["blocked_urls"]}),
+            call.get("https://protected.example/"),
+        ])
+        get_token.assert_called_once_with(driver, "caller-key")
+        self.assertEqual(post.call_args.args[0], "https://protected.example/session/check")
+        self.assertEqual(post.call_args.kwargs["json"], {
+            "purpose": "download", "challenge_token": "fresh-token"
+        })
+        self.assertEqual({cookie["name"] for cookie in session["cookies"]}, {"clearance", "pass"})
+        db_put.assert_called_once()
+        driver.quit.assert_called_once()
 
     @patch.object(handler.db, "get")
     @patch.object(handler, "_verify_and_cache")

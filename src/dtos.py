@@ -60,6 +60,7 @@ class V1RequestBase(object):
     # JSON body for the POST — either a dict or a JSON string
     post_json_body = None
     # Optional caller-supplied recipe for a Turnstile verification handshake.
+    # blocked_urls: optional CDP URL patterns to filter before loading the page.
     verification: dict = None
     # -------------------------------------------------------------------------
 
