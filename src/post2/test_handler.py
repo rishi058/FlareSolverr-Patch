@@ -108,10 +108,10 @@ class RequestPost2VerificationTests(unittest.TestCase):
         type(plain_host).shadow_root = PropertyMock(side_effect=NoSuchShadowRootException())
         shadow_host = Mock()
         shadow_host.shadow_root.find_elements.return_value = [shadow_frame]
-        driver.find_elements.side_effect = [[legacy_frame], [plain_host, shadow_host]]
+        driver.find_elements.side_effect = [[legacy_frame], [plain_host, shadow_host], []]
 
         self.assertEqual(handler._find_turnstile_frames(driver), [legacy_frame, shadow_frame])
-        self.assertEqual(driver.find_elements.call_args.args, (
+        self.assertEqual(driver.find_elements.call_args_list[1].args, (
             By.CSS_SELECTOR, "#flaresolverr-turnstile div"
         ))
 
@@ -122,9 +122,11 @@ class RequestPost2VerificationTests(unittest.TestCase):
         self, find_frames, action_chains, sleep
     ):
         driver = Mock()
-        driver.execute_script.side_effect = [None, True, True, "verified-token"]
+        driver.execute_script.side_effect = [
+            {"native": True}, {"token": "verified-token"},
+        ]
         driver.find_elements.return_value = []
-        frame = Mock(id="shadow-frame", size={"width": 300})
+        frame = Mock(id="shadow-frame", size={"width": 300, "height": 65})
         find_frames.return_value = [frame]
         actions = action_chains.return_value
         actions.move_to_element_with_offset.return_value = actions
@@ -132,18 +134,18 @@ class RequestPost2VerificationTests(unittest.TestCase):
 
         self.assertEqual(handler._wait_for_turnstile_token(driver, "caller-key"), "verified-token")
         actions.move_to_element_with_offset.assert_called_once_with(frame, -120, 0)
-        self.assertEqual(driver.execute_script.call_args_list[2].args[1], "caller-key")
+        self.assertEqual(driver.execute_script.call_count, 2)
 
     @patch.object(handler.db, "put")
     @patch.object(handler.stdlib_requests, "post")
-    @patch.object(handler.utils, "get_user_agent", return_value="browser-agent")
     @patch.object(handler, "_wait_for_turnstile_token", return_value="fresh-token")
     @patch.object(handler.utils, "get_webdriver")
     def test_verification_filters_only_caller_supplied_urls(
-        self, get_webdriver, get_token, get_user_agent, post, db_put
+        self, get_webdriver, get_token, post, db_put
     ):
         driver = get_webdriver.return_value
-        driver.get_cookies.return_value = [{"name": "clearance", "value": "clear"}]
+        driver.execute_cdp_cmd.return_value = {"cookies": [{"name": "clearance", "value": "clear"}]}
+        driver.execute_script.side_effect = ["browser-agent", None]
         post.return_value.status_code = 200
         post.return_value.json.return_value = {"verified": True}
         post.return_value.cookies = RequestsCookieJar()
@@ -160,8 +162,8 @@ class RequestPost2VerificationTests(unittest.TestCase):
         driver.assert_has_calls([
             call.execute_cdp_cmd("Network.enable", {}),
             call.execute_cdp_cmd("Network.setBlockedURLs", {"urls": recipe["blocked_urls"]}),
-            call.get("https://protected.example/"),
         ])
+        driver.get.assert_called_once_with("https://protected.example/")
         get_token.assert_called_once_with(driver, "caller-key")
         self.assertEqual(post.call_args.args[0], "https://protected.example/session/check")
         self.assertEqual(post.call_args.kwargs["json"], {
@@ -170,6 +172,120 @@ class RequestPost2VerificationTests(unittest.TestCase):
         self.assertEqual({cookie["name"] for cookie in session["cookies"]}, {"clearance", "pass"})
         db_put.assert_called_once()
         driver.quit.assert_called_once()
+
+    @patch.object(handler.time, "sleep")
+    @patch.object(handler, "ActionChains")
+    @patch.object(handler, "_find_turnstile_frames")
+    def test_does_not_click_placeholder_frame_before_it_is_rendered(
+        self, find_frames, action_chains, sleep
+    ):
+        driver = Mock()
+        driver.execute_script.side_effect = [
+            {"native": True}, {"native": True}, {"token": "token"},
+        ]
+        driver.find_elements.return_value = []
+        frame = Mock(id="frame")
+        type(frame).size = PropertyMock(side_effect=[
+            {"width": 1, "height": 1}, {"width": 300, "height": 65},
+        ])
+        find_frames.return_value = [frame]
+
+        self.assertEqual(handler._wait_for_turnstile_token(driver, "key"), "token")
+        action_chains.return_value.move_to_element_with_offset.assert_called_once_with(frame, -120, 0)
+
+    def test_page_owned_verification_does_not_render_a_second_widget(self):
+        driver = Mock()
+        driver.execute_script.return_value = {"response": {"status": 200, "body": {"success": True}}}
+
+        self.assertIsNone(handler._wait_for_turnstile_token(driver, "key"))
+        driver.execute_script.assert_called_once()
+
+    def test_client_error_is_reported_without_waiting_for_timeout(self):
+        driver = Mock()
+        driver.execute_script.return_value = {"error": "600010"}
+
+        with self.assertRaisesRegex(RuntimeError, "error 600010"):
+            handler._wait_for_turnstile_token(driver, "key")
+
+    @patch.object(handler.time, "sleep")
+    @patch.object(handler, "_find_turnstile_frames", return_value=[])
+    def test_pending_page_handshake_does_not_return_its_one_use_token(self, find_frames, sleep):
+        driver = Mock()
+        driver.execute_script.side_effect = [
+            {"token": "one-use-token", "pending": True, "native": True},
+            {"response": {"status": 200, "body": {"success": True}}},
+        ]
+
+        self.assertIsNone(handler._wait_for_turnstile_token(driver, "key"))
+        self.assertEqual(driver.execute_script.call_count, 2)
+
+    @patch.object(handler.time, "monotonic", return_value=100)
+    @patch.object(handler.time, "sleep")
+    @patch.object(handler, "ActionChains")
+    @patch.object(handler, "_find_turnstile_frames", return_value=[])
+    def test_fallback_render_still_works_on_pages_without_a_native_widget(
+        self, find_frames, action_chains, sleep, monotonic
+    ):
+        driver = Mock()
+        driver.execute_script.side_effect = [
+            {"available": True}, {"available": True}, True, {"token": "fallback-token"},
+        ]
+
+        def advance(_):
+            monotonic.return_value += 5
+
+        sleep.side_effect = advance
+
+        self.assertEqual(handler._wait_for_turnstile_token(driver, "key"), "fallback-token")
+        render_call = driver.execute_script.call_args_list[2]
+        self.assertIn("'error-callback'", render_call.args[0])
+        self.assertEqual(render_call.args[1], "key")
+        action_chains.return_value.move_by_offset.assert_called_once_with(1, 1)
+
+    @patch.object(handler.db, "put")
+    @patch.object(handler.stdlib_requests, "post")
+    @patch.object(handler, "_wait_for_turnstile_token", return_value=None)
+    @patch.object(handler.utils, "get_webdriver")
+    def test_page_verification_keeps_api_cookies_without_replaying_token(
+        self, get_webdriver, get_token, post, db_put
+    ):
+        driver = get_webdriver.return_value
+        driver.execute_cdp_cmd.return_value = {"cookies": [
+            {"name": "pass", "value": "verified", "path": "/api", "httpOnly": True, "expires": 1234},
+        ]}
+        driver.execute_script.side_effect = [
+            "browser-agent", {"status": 200, "body": {"verified": True}},
+        ]
+        recipe = {
+            "endpoint": "api/check", "site_key": "key",
+            "token_field": "token", "success_field": "verified",
+        }
+
+        session = handler._verify_and_cache("https://protected.example/", recipe)
+
+        self.assertEqual(session["cookies"][0]["name"], "pass")
+        self.assertEqual(session["cookies"][0]["expiry"], 1234)
+        driver.execute_cdp_cmd.assert_any_call("Network.getCookies", {
+            "urls": ["https://protected.example/", "https://protected.example/api/check"],
+        })
+        post.assert_not_called()
+        db_put.assert_called_once()
+
+    @patch.object(handler.db, "get", return_value={"cookies": [], "headers": {}, "cached_at": 1})
+    @patch.object(handler, "_verify_and_cache", return_value=None)
+    @patch.object(handler, "_do_post", return_value=({"code": "VERIFY_REQUIRED"}, 403, None))
+    def test_failed_verification_is_not_reported_as_ok(self, do_post, verify, db_get):
+        response = handler.cmd_request_post2(V1RequestBase({
+            "base_url": "https://protected.example/", "post_endpoint": "api/file",
+            "post_json_body": {},
+            "verification": {"trigger": {"field": "code", "equals": "VERIFY_REQUIRED"}},
+        }))
+
+        self.assertEqual(response.status, "error")
+        self.assertEqual(response.target_url_response["status_code"], 403)
+        self.assertEqual(response.target_url_response["body"], {"code": "VERIFY_REQUIRED"})
+        self.assertIn("verification failed", response.message)
+        self.assertEqual(do_post.call_count, 1)
 
     @patch.object(handler.db, "get")
     @patch.object(handler, "_verify_and_cache")

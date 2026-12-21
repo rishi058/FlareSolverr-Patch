@@ -33,7 +33,8 @@ RUN dpkg -i /libgl1-mesa-dri.deb \
     && rm -f /usr/lib/*/mfx/* \
     # Create flaresolverr user
     && useradd --home-dir /app --shell /bin/sh flaresolverr \
-    && mv /usr/bin/chromedriver chromedriver \
+    # New Debian builds use a symlink; copy its target so the service can patch it.
+    && cp -L /usr/bin/chromedriver /app/chromedriver \
     && chown -R flaresolverr:flaresolverr . \
     # Create config dir
     && mkdir /config \

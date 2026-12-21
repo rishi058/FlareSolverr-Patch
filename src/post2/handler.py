@@ -138,6 +138,13 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
 
         if session is not None:
             resp_data, status_code, error = _do_post(post_url, json_body, session)
+        else:
+            res = _error_response("Browser verification failed; see service logs for details.", start_ts)
+            res.target_url_response = {
+                "status_code": status_code, "body": resp_data,
+                "error": res.message,
+            }
+            return res
 
     # ── Step 4: Handle remaining 403s (stale cookie) — ONE retry ─────────
     elif status_code == 403:
@@ -281,31 +288,51 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
             # DNS or bake site-specific advertising rules into the service.
             driver.execute_cdp_cmd("Network.enable", {})
             driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": blocked_urls})
+        _observe_page_verification(driver, verify_url)
         driver.get(base_url)
         token = _wait_for_turnstile_token(driver, site_key)
 
-        cookies = driver.get_cookies() or []
-        user_agent = utils.get_user_agent(driver)
-        headers = _request_headers(verify_url, user_agent)
-        verify_body = dict(verification.get("body") or {})
-        verify_body[token_field] = token
-        response = stdlib_requests.post(
-            verify_url,
-            headers=headers,
-            cookies={cookie["name"]: cookie["value"] for cookie in cookies},
-            json=verify_body,
-            timeout=60,
+        # WebDriver's get_cookies() is scoped to the current URL. Include the
+        # API endpoint to retain HttpOnly verification cookies with Path=/api.
+        cookies = driver.execute_cdp_cmd(
+            "Network.getCookies", {"urls": [base_url, verify_url]}
+        ).get("cookies", [])
+        for cookie in cookies:
+            if cookie.get("expires", -1) > 0:
+                cookie["expiry"] = int(cookie["expires"])
+        user_agent = driver.execute_script("return navigator.userAgent;")
+        page_response = driver.execute_script(
+            "return window.__flaresolverrVerificationResponse || null;"
         )
-
-        try:
-            response_data = response.json()
-        except Exception:
-            response_data = None
+        response_cookies = None
+        if page_response is not None:
+            # The page already submitted its one-use token. Never replay it.
+            response_status = page_response["status"]
+            response_data = page_response.get("body")
+        else:
+            if not token:
+                raise RuntimeError("Verification completed without a token or page response")
+            headers = _request_headers(verify_url, user_agent)
+            verify_body = dict(verification.get("body") or {})
+            verify_body[token_field] = token
+            response = stdlib_requests.post(
+                verify_url,
+                headers=headers,
+                cookies={cookie["name"]: cookie["value"] for cookie in cookies},
+                json=verify_body,
+                timeout=60,
+            )
+            response_status = response.status_code
+            response_cookies = response.cookies
+            try:
+                response_data = response.json()
+            except Exception:
+                response_data = None
 
         expected_status = verification.get("success_status", 200)
         success_field = verification.get("success_field")
         success_value = verification.get("success_value", True)
-        verified = response.status_code == expected_status
+        verified = response_status == expected_status
         if success_field is not None:
             verified = (
                 verified
@@ -317,12 +344,13 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
             logging.error(
                 "[post2] Turnstile verification failed for %s: HTTP %s body=%s",
                 base_url,
-                response.status_code,
-                response_data if response_data is not None else response.text,
+                response_status,
+                response_data,
             )
             return None
 
-        cookies = _merge_response_cookies(cookies, response.cookies)
+        if response_cookies is not None:
+            cookies = _merge_response_cookies(cookies, response_cookies)
         session = {"cookies": cookies, "headers": {"User-Agent": user_agent}}
         db.put(base_url, session["cookies"], session["headers"])
         logging.info(f"[post2] Turnstile verification completed for {base_url}")
@@ -340,34 +368,86 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
                 logging.debug("[post2] Failed to close Turnstile browser", exc_info=True)
 
 
-def _wait_for_turnstile_token(driver, site_key: str) -> str:
-    """Render the site's Turnstile widget and wait until it emits a token."""
-    deadline = time.monotonic() + _TURNSTILE_VERIFY_TIMEOUT_SECONDS
+def _observe_page_verification(driver, verify_url: str) -> None:
+    """Observe a page-owned fetch handshake without reading/replaying its token."""
+    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+        (() => {
+            const verifyUrl = VERIFY_URL;
+            const originalFetch = window.fetch;
+            window.__flaresolverrVerificationPending = false;
+            window.__flaresolverrVerificationResponse = null;
+            window.fetch = async function(...args) {
+                const requestUrl = args[0] instanceof Request ? args[0].url : String(args[0]);
+                const observed = new URL(requestUrl, location.href).href === verifyUrl;
+                if (observed) window.__flaresolverrVerificationPending = true;
+                try {
+                    const response = await originalFetch.apply(this, args);
+                    if (observed) {
+                        let body = null;
+                        try { body = await response.clone().json(); } catch (_) {}
+                        window.__flaresolverrVerificationResponse = {status: response.status, body};
+                    }
+                    return response;
+                } finally {
+                    if (observed) window.__flaresolverrVerificationPending = false;
+                }
+            };
+        })();
+    """.replace("VERIFY_URL", json.dumps(verify_url))})
+
+
+def _wait_for_turnstile_token(driver, site_key: str) -> str | None:
+    """Prefer the native widget; return None when the page submits verification."""
+    started = time.monotonic()
+    deadline = started + _TURNSTILE_VERIFY_TIMEOUT_SECONDS
     clicked_frames = set()
     widget_rendered = False
+    interaction_sent = False
+    native_seen = False
+    native_missing_since = None
 
     while time.monotonic() < deadline:
-        token = driver.execute_script(
+        state = driver.execute_script(
             """
-            if (window.__flaresolverrTurnstileToken) {
-              return window.__flaresolverrTurnstileToken;
-            }
             const inputs = document.querySelectorAll(
               'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
             );
+            let token = window.__flaresolverrTurnstileToken || null;
             for (const input of inputs) {
-              if (input.value) return input.value;
+              if (input.value) token = input.value;
             }
-            return null;
+            return {
+                token,
+                response: window.__flaresolverrVerificationResponse || null,
+                pending: !!window.__flaresolverrVerificationPending,
+                error: window.__flaresolverrTurnstileError || null,
+                native: [...inputs].some(i => !i.closest('#flaresolverr-turnstile')),
+                available: typeof window.turnstile === 'object'
+            };
             """
         )
-        if token:
-            return token
+        if state.get("response") is not None:
+            return None
+        if state.get("error"):
+            code = str(state["error"])
+            if not (len(code) == 6 and code.isdigit()) and code != "timeout":
+                code = "unknown"
+            raise RuntimeError(f"Turnstile widget reported error {code}")
+        if state.get("token") and not state.get("pending"):
+            return state["token"]
 
-        turnstile_available = driver.execute_script(
-            "return typeof window.turnstile === 'object';"
-        )
-        if turnstile_available and not widget_rendered:
+        if state.get("native"):
+            native_seen = True
+            native_missing_since = None
+        elif native_seen and not state.get("pending"):
+            if native_missing_since is None:
+                native_missing_since = time.monotonic()
+            elif time.monotonic() - native_missing_since >= 2:
+                raise RuntimeError("Page Turnstile widget closed without completing verification")
+
+        # Give interaction/idle-triggered page widgets time to appear. Render
+        # a fallback only if the page has not provided a widget of its own.
+        if state.get("available") and not native_seen and not widget_rendered and time.monotonic() - started >= 5:
             widget_rendered = bool(driver.execute_script(
                 """
                 const siteKey = arguments[0];
@@ -385,6 +465,12 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
                     appearance: 'always',
                     callback: token => {
                       window.__flaresolverrTurnstileToken = token;
+                    },
+                    'error-callback': code => {
+                      window.__flaresolverrTurnstileError = String(code);
+                    },
+                    'timeout-callback': () => {
+                      window.__flaresolverrTurnstileError = 'timeout';
                     }
                   });
                   return true;
@@ -394,7 +480,7 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
                 """,
                 site_key,
             ))
-        else:
+        elif not interaction_sent and not native_seen and not widget_rendered:
             # The site loads Turnstile after the first user interaction.
             try:
                 ActionChains(driver).move_by_offset(1, 1).click().perform()
@@ -402,6 +488,7 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
                 driver.execute_script(
                     "window.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));"
                 )
+            interaction_sent = True
 
         frames = _find_turnstile_frames(driver)
         for frame in frames:
@@ -409,6 +496,9 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
             if frame_id in clicked_frames:
                 continue
             try:
+                size = frame.size
+                if not frame.is_displayed() or size["width"] < 100 or size["height"] < 30:
+                    continue
                 driver.switch_to.frame(frame)
                 checkboxes = driver.find_elements(By.CSS_SELECTOR, 'input[type="checkbox"]')
                 if checkboxes:
@@ -418,7 +508,7 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str:
                     # The checkbox can itself be inside a closed shadow root.
                     # Click its position near the frame's left edge rather
                     # than the frame centre (which is only label text).
-                    checkbox_offset = 30 - frame.size["width"] / 2
+                    checkbox_offset = 30 - size["width"] / 2
                     ActionChains(driver).move_to_element_with_offset(
                         frame, checkbox_offset, 0
                     ).click().perform()
@@ -439,12 +529,20 @@ def _find_turnstile_frames(driver) -> list:
     frames = driver.find_elements(By.CSS_SELECTOR, selector)
     # Modern Turnstile inserts its iframe into a closed shadow root. Normal
     # document selectors cannot see it, but WebDriver's shadow-root API can.
-    for host in driver.find_elements(By.CSS_SELECTOR, "#flaresolverr-turnstile div"):
+    hosts = driver.find_elements(By.CSS_SELECTOR, "#flaresolverr-turnstile div")
+    for element in driver.find_elements(
+        By.CSS_SELECTOR, 'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+    ):
+        try:
+            hosts.extend(element.find_element(By.XPATH, "..").find_elements(By.CSS_SELECTOR, "div"))
+        except StaleElementReferenceException:
+            continue
+    for host in hosts:
         try:
             frames.extend(host.shadow_root.find_elements(By.CSS_SELECTOR, selector))
         except (NoSuchShadowRootException, StaleElementReferenceException):
             continue
-    return frames
+    return list({frame.id: frame for frame in frames}.values())
 
 
 def _merge_response_cookies(cookies: list, response_cookies) -> list:
