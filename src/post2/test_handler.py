@@ -11,6 +11,81 @@ from post2 import handler
 
 
 class RequestPost2VerificationTests(unittest.TestCase):
+    def setUp(self):
+        # Navigation is covered separately; preserve the stage boundary here.
+        self.enterContext(patch.object(
+            handler, "_navigate_for_verification", side_effect=lambda driver, url: driver.get(url),
+        ))
+
+    @patch.object(handler.db, "get", return_value=None)
+    @patch.object(handler, "_solve_and_cache")
+    @patch.object(handler, "_verify_and_cache")
+    @patch.object(handler, "_do_post")
+    def test_cold_cache_calls_api_then_native_verification_without_standard_bootstrap(
+        self, do_post, verify, solve, db_get
+    ):
+        verified = {"cookies": [{"name": "pass", "value": "ok"}], "headers": {}}
+        verify.return_value = verified
+        do_post.side_effect = [
+            ({"code": "VERIFY_REQUIRED"}, 403, None),
+            ({"files": ["video"]}, 200, None),
+        ]
+        recipe = {"trigger": {"field": "code", "equals": "VERIFY_REQUIRED"}}
+
+        response = handler.cmd_request_post2(V1RequestBase({
+            "base_url": "https://protected.example/", "post_endpoint": "api/file",
+            "post_json_body": {}, "verification": recipe,
+        }))
+
+        self.assertEqual(response.status, "ok")
+        self.assertEqual(response.target_url_response["body"], {"files": ["video"]})
+        solve.assert_not_called()
+        verify.assert_called_once_with("https://protected.example/", recipe, None)
+        self.assertEqual(do_post.call_args_list[0].args[2]["cookies"], [])
+        self.assertIs(do_post.call_args_list[1].args[2], verified)
+
+    @patch.object(handler.db, "get", return_value=None)
+    @patch.object(handler, "_solve_and_cache")
+    @patch.object(handler, "_verify_and_cache")
+    @patch.object(handler, "_do_post", return_value=({"files": []}, 200, None))
+    def test_cold_cache_does_not_open_browser_when_api_accepts_request(
+        self, do_post, verify, solve, db_get
+    ):
+        response = handler.cmd_request_post2(V1RequestBase({
+            "base_url": "https://protected.example/", "post_endpoint": "api/file",
+            "post_json_body": {}, "verification": {"trigger": {"status_code": 403}},
+        }))
+
+        self.assertEqual(response.status, "ok")
+        solve.assert_not_called()
+        verify.assert_not_called()
+        do_post.assert_called_once()
+
+    @patch.object(handler.db, "get", return_value=None)
+    @patch.object(handler, "_solve_and_cache", return_value={"cookies": [], "headers": {}})
+    @patch.object(handler, "_do_post", return_value=({"files": []}, 200, None))
+    def test_standard_bootstrap_is_preserved_without_verification_recipe(self, do_post, solve, db_get):
+        response = handler.cmd_request_post2(V1RequestBase({
+            "base_url": "https://protected.example/", "post_endpoint": "api/file", "post_json_body": {},
+        }))
+
+        self.assertEqual(response.status, "ok")
+        solve.assert_called_once_with("https://protected.example/", None)
+
+    @patch.object(handler.db, "remove")
+    @patch.object(handler.db, "get", return_value=None)
+    @patch.object(handler, "_solve_and_cache", return_value={"cookies": [], "headers": {}})
+    @patch.object(handler, "_do_post", side_effect=[("Access denied", 403, None), ({"files": []}, 200, None)])
+    def test_nonmatching_403_keeps_standard_challenge_fallback(self, do_post, solve, db_get, db_remove):
+        response = handler.cmd_request_post2(V1RequestBase({
+            "base_url": "https://protected.example/", "post_endpoint": "api/file", "post_json_body": {},
+            "verification": {"trigger": {"field": "code", "equals": "VERIFY_REQUIRED"}},
+        }))
+
+        self.assertEqual(response.status, "ok")
+        solve.assert_called_once_with("https://protected.example/", None)
+        self.assertEqual(do_post.call_count, 2)
+
     def test_detects_verification_challenge(self):
         recipe = {
             "trigger": {
@@ -402,6 +477,30 @@ class RequestPost2VerificationTests(unittest.TestCase):
 
         self.assertEqual(solve.call_args.args[0].proxy, {"url": "socks5://127.0.0.1:18550"})
         self.assertEqual(db_put.call_args.args[0], handler._session_cache_key("https://protected.example/", proxy))
+
+
+class VerificationNavigationTests(unittest.TestCase):
+    @patch.object(handler, "WebDriverWait")
+    def test_navigation_waits_for_document_without_full_page_load(self, wait):
+        driver = Mock()
+        driver.execute_cdp_cmd.return_value = {}
+        driver.execute_script.return_value = True
+        wait.return_value.until.side_effect = lambda predicate: predicate(driver)
+
+        handler._navigate_for_verification(driver, "https://protected.example/")
+
+        driver.execute_cdp_cmd.assert_called_once_with("Page.navigate", {"url": "https://protected.example/"})
+        driver.get.assert_not_called()
+        self.assertIn("document.readyState", driver.execute_script.call_args.args[0])
+
+    @patch.object(handler, "WebDriverWait")
+    def test_navigation_error_is_not_misreported_as_widget_timeout(self, wait):
+        driver = Mock()
+        driver.execute_cdp_cmd.return_value = {"errorText": "net::ERR_PROXY_CONNECTION_FAILED"}
+
+        with self.assertRaisesRegex(RuntimeError, "Verification navigation failed"):
+            handler._navigate_for_verification(driver, "https://protected.example/")
+        wait.assert_not_called()
 
 
 if __name__ == "__main__":

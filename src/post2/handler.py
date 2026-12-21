@@ -23,6 +23,7 @@ import requests as stdlib_requests
 from selenium.common.exceptions import NoSuchShadowRootException, StaleElementReferenceException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
 
 from dtos import STATUS_OK, STATUS_ERROR, V1RequestBase, V1ResponseBase
 from post2 import db
@@ -99,6 +100,12 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
 
     # ── Step 1: Fast path — check cache without any lock ─────────────────
     session = db.get(cache_key)
+    if session is None and req.verification:
+        # Let the API request decide whether its configured verification flow
+        # is needed. A standard page-challenge solve cannot complete an
+        # application-owned handshake and can time out before this API is called.
+        session = {"cookies": [], "headers": {"User-Agent": utils.USER_AGENT or ""}}
+        logging.info(f"[post2] No verified session for {base_url}; trying API before browser verification")
 
     if session is None:
         # Coalesced solve: per-URL lock ensures only one browser solve
@@ -339,7 +346,7 @@ def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = No
             driver.execute_cdp_cmd("Network.enable", {})
             driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": blocked_urls})
         _observe_page_verification(driver, verify_url)
-        driver.get(base_url)
+        _navigate_for_verification(driver, base_url)
         token = _wait_for_turnstile_token(driver, site_key)
 
         # WebDriver's get_cookies() is scoped to the current URL. Include the
@@ -417,6 +424,18 @@ def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = No
                 driver.quit()
             except Exception:
                 logging.debug("[post2] Failed to close Turnstile browser", exc_info=True)
+
+
+def _navigate_for_verification(driver, base_url: str) -> None:
+    """Wait for the document, not third-party frames/ads that may never finish."""
+    result = driver.execute_cdp_cmd("Page.navigate", {"url": base_url})
+    if result.get("errorText"):
+        raise RuntimeError(f"Verification navigation failed: {result['errorText']}")
+    WebDriverWait(driver, min(30, _TURNSTILE_VERIFY_TIMEOUT_SECONDS)).until(
+        lambda browser: browser.execute_script(
+            "return location.href !== 'about:blank' && !!document.body && document.readyState !== 'loading';"
+        )
+    )
 
 
 def _observe_page_verification(driver, verify_url: str) -> None:
