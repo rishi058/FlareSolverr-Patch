@@ -338,7 +338,9 @@ def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = No
     verify_url = urljoin(base_url, endpoint)
 
     try:
-        driver = utils.get_webdriver(_browser_proxy(proxy))
+        # Explicit document readiness below owns navigation timing; ChromeDriver
+        # must not add its implicit full-page wait to every CDP command.
+        driver = utils.get_webdriver(_browser_proxy(proxy), page_load_strategy="none")
         blocked_urls = verification.get("blocked_urls") or []
         if blocked_urls:
             # Browser-local filtering, supplied by the caller. Do not change
@@ -346,7 +348,9 @@ def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = No
             driver.execute_cdp_cmd("Network.enable", {})
             driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": blocked_urls})
         _observe_page_verification(driver, verify_url)
+        logging.info("[post2] Opening verification document for %s", base_url)
         _navigate_for_verification(driver, base_url)
+        logging.info("[post2] Verification document ready for %s", base_url)
         token = _wait_for_turnstile_token(driver, site_key)
 
         # WebDriver's get_cookies() is scoped to the current URL. Include the
@@ -433,7 +437,7 @@ def _navigate_for_verification(driver, base_url: str) -> None:
         raise RuntimeError(f"Verification navigation failed: {result['errorText']}")
     WebDriverWait(driver, min(30, _TURNSTILE_VERIFY_TIMEOUT_SECONDS)).until(
         lambda browser: browser.execute_script(
-            "return location.href !== 'about:blank' && !!document.body && document.readyState !== 'loading';"
+            "return ['http:', 'https:'].includes(location.protocol) && !!document.body && document.readyState !== 'loading';"
         )
     )
 

@@ -242,7 +242,9 @@ class RequestPost2VerificationTests(unittest.TestCase):
         ])
         driver.get.assert_called_once_with("https://protected.example/")
         get_token.assert_called_once_with(driver, "caller-key")
-        get_webdriver.assert_called_once_with({"url": "socks5://127.0.0.1:18550"})
+        get_webdriver.assert_called_once_with(
+            {"url": "socks5://127.0.0.1:18550"}, page_load_strategy="none",
+        )
         self.assertEqual(post.call_args.args[0], "https://protected.example/session/check")
         self.assertEqual(post.call_args.kwargs["proxies"], {
             "http": "socks5h://127.0.0.1:18550", "https": "socks5h://127.0.0.1:18550",
