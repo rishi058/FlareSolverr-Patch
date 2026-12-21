@@ -77,6 +77,7 @@ class RequestPost2VerificationTests(unittest.TestCase):
                 "token_field": "token",
                 "success_field": "success",
             },
+            None,
         )
 
     def test_merges_verification_response_cookies(self):
@@ -157,7 +158,8 @@ class RequestPost2VerificationTests(unittest.TestCase):
             "body": {"purpose": "download"},
             "blocked_urls": ["*://ads.example/*"],
         }
-        session = handler._verify_and_cache("https://protected.example/", recipe)
+        proxy = {"url": "socks5h://127.0.0.1:18550"}
+        session = handler._verify_and_cache("https://protected.example/", recipe, proxy)
 
         driver.assert_has_calls([
             call.execute_cdp_cmd("Network.enable", {}),
@@ -165,7 +167,11 @@ class RequestPost2VerificationTests(unittest.TestCase):
         ])
         driver.get.assert_called_once_with("https://protected.example/")
         get_token.assert_called_once_with(driver, "caller-key")
+        get_webdriver.assert_called_once_with({"url": "socks5://127.0.0.1:18550"})
         self.assertEqual(post.call_args.args[0], "https://protected.example/session/check")
+        self.assertEqual(post.call_args.kwargs["proxies"], {
+            "http": "socks5h://127.0.0.1:18550", "https": "socks5h://127.0.0.1:18550",
+        })
         self.assertEqual(post.call_args.kwargs["json"], {
             "purpose": "download", "challenge_token": "fresh-token"
         })
@@ -329,6 +335,73 @@ class RequestPost2VerificationTests(unittest.TestCase):
         self.assertEqual(response.target_url_response["status_code"], 200)
         verify_and_cache.assert_not_called()
         self.assertIs(do_post.call_args_list[1].args[2], refreshed_session)
+
+    def test_sessions_are_isolated_by_proxy_without_storing_credentials_in_key(self):
+        base = "https://protected.example/"
+        proxy = {"url": "http://proxy.example:8080", "username": "user", "password": "secret"}
+        key = handler._session_cache_key(base, proxy)
+
+        self.assertEqual(handler._session_cache_key(base, None), base)
+        self.assertNotEqual(key, base)
+        self.assertNotIn("secret", key)
+        self.assertNotEqual(key, handler._session_cache_key(base, {"url": "http://other.example:8080"}))
+
+    def test_proxy_adapters_preserve_remote_dns_and_authentication(self):
+        proxy = {"url": "socks5h://127.0.0.1:18550"}
+        self.assertEqual(handler._browser_proxy(proxy), {"url": "socks5://127.0.0.1:18550"})
+        self.assertEqual(handler._request_proxies({"url": "socks5://127.0.0.1:18550"})["https"], proxy["url"])
+        self.assertIsNone(handler._browser_proxy(None))
+        self.assertIsNone(handler._request_proxies(None))
+
+        proxy = {"url": "http://user:p%40ss@proxy.example:8080"}
+        self.assertEqual(handler._browser_proxy(proxy), {
+            "url": "http://proxy.example:8080", "username": "user", "password": "p@ss",
+        })
+        self.assertEqual(handler._request_proxies({
+            "url": "http://proxy.example:8080", "username": "user", "password": "p@ss",
+        })["https"], proxy["url"])
+
+    @patch.object(handler.db, "get", return_value={"cookies": [], "headers": {}, "cached_at": 1})
+    @patch.object(handler, "_do_post", return_value=({"files": []}, 200, None))
+    def test_configured_outbound_proxy_and_request_override(self, do_post, db_get):
+        from os import environ
+
+        with patch.dict(environ, {"POST2_OUTBOUND_PROXY_URL": "socks5h://127.0.0.1:18550"}):
+            for explicit in (None, {"url": "http://other.example:8080"}):
+                expected = explicit or {"url": "socks5h://127.0.0.1:18550"}
+                response = handler.cmd_request_post2(V1RequestBase({
+                    "base_url": "https://protected.example/", "post_endpoint": "api/file",
+                    "post_json_body": {}, "proxy": explicit,
+                }))
+                self.assertEqual(response.status, "ok")
+                self.assertEqual(do_post.call_args.args[3], expected)
+                db_get.assert_called_with(handler._session_cache_key("https://protected.example/", expected))
+
+    @patch.object(handler.stdlib_requests, "post")
+    def test_metadata_post_uses_configured_proxy(self, post):
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"files": []}
+        proxy = {"url": "socks5://127.0.0.1:18550"}
+
+        result = handler._do_post("https://protected.example/api/file", {}, {"cookies": [], "headers": {}}, proxy)
+
+        self.assertEqual(result, ({"files": []}, 200, None))
+        self.assertEqual(post.call_args.kwargs["proxies"]["https"], "socks5h://127.0.0.1:18550")
+
+    @patch.object(handler.db, "put")
+    @patch.object(handler.db, "get", return_value={"cached_at": 1})
+    def test_initial_browser_solve_uses_same_proxy_and_isolated_cache(self, db_get, db_put):
+        import sys
+
+        solve = Mock(return_value=SimpleNamespace(status="ok", solution=SimpleNamespace(
+            userAgent="browser-agent", cookies=[], headers={},
+        )))
+        proxy = {"url": "socks5h://127.0.0.1:18550"}
+        with patch.dict(sys.modules, {"flaresolverr_service": SimpleNamespace(_cmd_request_get=solve)}):
+            handler._solve_and_cache("https://protected.example/", proxy)
+
+        self.assertEqual(solve.call_args.args[0].proxy, {"url": "socks5://127.0.0.1:18550"})
+        self.assertEqual(db_put.call_args.args[0], handler._session_cache_key("https://protected.example/", proxy))
 
 
 if __name__ == "__main__":

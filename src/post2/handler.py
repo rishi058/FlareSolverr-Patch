@@ -11,12 +11,13 @@ request.post2 flow:
      If still 403 → return the 403 response (don't loop).
   5. Return a rich response dict to the caller.
 """
+import hashlib
 import json
 import logging
 import os
 import threading
 import time
-from urllib.parse import urljoin
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 import requests as stdlib_requests
 from selenium.common.exceptions import NoSuchShadowRootException, StaleElementReferenceException
@@ -76,6 +77,14 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
 
     base_url = req.base_url.rstrip("/") + "/"
     post_url = urljoin(base_url, req.post_endpoint)
+    # A request-specific proxy overrides the optional service-wide egress.
+    # Keep the browser, verification POST, and target POST on this same route.
+    proxy = req.proxy
+    if proxy is None and os.environ.get("POST2_OUTBOUND_PROXY_URL"):
+        proxy = {"url": os.environ["POST2_OUTBOUND_PROXY_URL"]}
+    if proxy and (not isinstance(proxy, dict) or not proxy.get("url")):
+        return _error_response("'proxy' must be an object containing a URL.", start_ts)
+    cache_key = _session_cache_key(base_url, proxy)
 
     # Parse the JSON body (accepts string or dict)
     try:
@@ -89,19 +98,19 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
     logging.info(f"[post2] base_url={base_url}  post_url={post_url}")
 
     # ── Step 1: Fast path — check cache without any lock ─────────────────
-    session = db.get(base_url)
+    session = db.get(cache_key)
 
     if session is None:
         # Coalesced solve: per-URL lock ensures only one browser solve
-        url_lock = _get_url_lock(base_url)
+        url_lock = _get_url_lock(cache_key)
         with url_lock:
             # Double-check: another thread may have just solved & cached it
-            session = db.get(base_url)
+            session = db.get(cache_key)
             if session is None:
                 logging.info(f"[post2] Cache MISS for {base_url} — solving CF challenge...")
                 _browser_semaphore.acquire()
                 try:
-                    session = _solve_and_cache(base_url)
+                    session = _solve_and_cache(base_url, proxy)
                 finally:
                     _browser_semaphore.release()
                 if session is None:
@@ -113,7 +122,7 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
                     )
 
     # ── Step 2: Make the JSON POST ────────────────────────────────────────
-    resp_data, status_code, error = _do_post(post_url, json_body, session)
+    resp_data, status_code, error = _do_post(post_url, json_body, session, proxy)
 
     # ── Step 3: Complete the site's Turnstile verification when required ─
     # Some sites allow the initial Cloudflare page request but protect their
@@ -123,21 +132,21 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
     if verification and _requires_verification(resp_data, status_code, verification):
         logging.info(f"[post2] API verification required for {base_url}")
         failed_cached_at = session.get("cached_at")
-        url_lock = _get_url_lock(base_url)
+        url_lock = _get_url_lock(cache_key)
         with url_lock:
-            latest_session = db.get(base_url)
+            latest_session = db.get(cache_key)
             latest_cached_at = latest_session.get("cached_at") if latest_session else None
             if latest_session is not None and latest_cached_at != failed_cached_at:
                 session = latest_session
             else:
                 _browser_semaphore.acquire()
                 try:
-                    session = _verify_and_cache(base_url, verification)
+                    session = _verify_and_cache(base_url, verification, proxy)
                 finally:
                     _browser_semaphore.release()
 
         if session is not None:
-            resp_data, status_code, error = _do_post(post_url, json_body, session)
+            resp_data, status_code, error = _do_post(post_url, json_body, session, proxy)
         else:
             res = _error_response("Browser verification failed; see service logs for details.", start_ts)
             res.target_url_response = {
@@ -149,15 +158,15 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
     # ── Step 4: Handle remaining 403s (stale cookie) — ONE retry ─────────
     elif status_code == 403:
         logging.info(f"[post2] Got 403 — evicting cache and retrying once for {base_url}")
-        db.remove(base_url)
-        url_lock = _get_url_lock(base_url)
+        db.remove(cache_key)
+        url_lock = _get_url_lock(cache_key)
         with url_lock:
             # Re-check: another concurrent 403-retry may have already re-solved
-            session = db.get(base_url)
+            session = db.get(cache_key)
             if session is None:
                 _browser_semaphore.acquire()
                 try:
-                    session = _solve_and_cache(base_url)
+                    session = _solve_and_cache(base_url, proxy)
                 finally:
                     _browser_semaphore.release()
                 if session is None:
@@ -165,7 +174,7 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
                     return _error_response(
                         "Got 403 and failed to refresh Cloudflare session.", start_ts
                     )
-        resp_data, status_code, error = _do_post(post_url, json_body, session)
+        resp_data, status_code, error = _do_post(post_url, json_body, session, proxy)
 
     # ── Build response ────────────────────────────────────────────────────
     elapsed_sec = round((time.time() * 1000 - start_ts) / 1000)
@@ -196,7 +205,46 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
 # Helpers
 # ──────────────────────────────────────────────
 
-def _solve_and_cache(base_url: str) -> dict | None:
+def _session_cache_key(base_url: str, proxy: dict | None) -> str:
+    """Isolate cookies and in-flight verification by outbound route."""
+    if not proxy:
+        return base_url
+    digest = hashlib.sha256(json.dumps(proxy, sort_keys=True).encode()).hexdigest()
+    return f"{base_url}#proxy={digest}"
+
+
+def _browser_proxy(proxy: dict | None) -> dict | None:
+    if not proxy:
+        return None
+    result = dict(proxy)
+    parsed = urlsplit(result["url"])
+    if parsed.username is not None:
+        result.setdefault("username", unquote(parsed.username))
+        result.setdefault("password", unquote(parsed.password or ""))
+        parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[1])
+    if parsed.scheme == "socks5h":
+        parsed = parsed._replace(scheme="socks5")
+    result["url"] = urlunsplit(parsed)
+    return result
+
+
+def _request_proxies(proxy: dict | None) -> dict | None:
+    if not proxy:
+        return None
+    parsed = urlsplit(proxy["url"])
+    if "username" in proxy and "password" in proxy:
+        host = parsed.netloc.rsplit("@", 1)[-1]
+        username = quote(str(proxy["username"]), safe="")
+        password = quote(str(proxy["password"]), safe="")
+        parsed = parsed._replace(netloc=f"{username}:{password}@{host}")
+    # Use remote DNS, matching Chromium's SOCKS5 behaviour.
+    if parsed.scheme == "socks5":
+        parsed = parsed._replace(scheme="socks5h")
+    url = urlunsplit(parsed)
+    return {"http": url, "https": url}
+
+
+def _solve_and_cache(base_url: str, proxy: dict | None = None) -> dict | None:
     """
     Directly invoke FlareSolverr's internal request.get handler to solve the
     CF challenge (no HTTP round-trip — works on Render / any platform).
@@ -219,6 +267,7 @@ def _solve_and_cache(base_url: str) -> dict | None:
             "url": base_url,
             "maxTimeout": _CF_SOLVE_TIMEOUT_MS,
             "returnOnlyCookies": False,  # we want headers too
+            "proxy": _browser_proxy(proxy),
         })
         res = _cmd_request_get(internal_req)
     except Exception as e:
@@ -243,12 +292,13 @@ def _solve_and_cache(base_url: str) -> dict | None:
     #       {"name": "cf_clearance", "value": "...", ...}
     #       No need to extract it separately — it's saved with all cookies.
 
-    db.put(base_url, cookies, headers)
+    cache_key = _session_cache_key(base_url, proxy)
+    db.put(cache_key, cookies, headers)
     logging.info(f"[post2] Challenge solved for {base_url}, full session cached.")
 
     # Return the persisted record so cached_at can distinguish this session
     # from a verification refresh performed by a concurrent request.
-    return db.get(base_url)
+    return db.get(cache_key)
 
 
 def _requires_verification(response_data, status_code: int, verification: dict) -> bool:
@@ -266,7 +316,7 @@ def _requires_verification(response_data, status_code: int, verification: dict) 
     return response_data.get(field) == trigger.get("equals")
 
 
-def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
+def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = None) -> dict | None:
     """Solve the embedded Turnstile widget, verify it, and cache pass cookies."""
     driver = None
     endpoint = verification.get("endpoint")
@@ -281,7 +331,7 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
     verify_url = urljoin(base_url, endpoint)
 
     try:
-        driver = utils.get_webdriver(None)
+        driver = utils.get_webdriver(_browser_proxy(proxy))
         blocked_urls = verification.get("blocked_urls") or []
         if blocked_urls:
             # Browser-local filtering, supplied by the caller. Do not change
@@ -321,6 +371,7 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
                 cookies={cookie["name"]: cookie["value"] for cookie in cookies},
                 json=verify_body,
                 timeout=60,
+                proxies=_request_proxies(proxy),
             )
             response_status = response.status_code
             response_cookies = response.cookies
@@ -352,7 +403,7 @@ def _verify_and_cache(base_url: str, verification: dict) -> dict | None:
         if response_cookies is not None:
             cookies = _merge_response_cookies(cookies, response_cookies)
         session = {"cookies": cookies, "headers": {"User-Agent": user_agent}}
-        db.put(base_url, session["cookies"], session["headers"])
+        db.put(_session_cache_key(base_url, proxy), session["cookies"], session["headers"])
         logging.info(f"[post2] Turnstile verification completed for {base_url}")
         return session
     except Exception as exc:
@@ -577,7 +628,7 @@ def _request_headers(post_url: str, user_agent: str) -> dict:
     }
 
 
-def _do_post(post_url: str, json_body: dict, session: dict):
+def _do_post(post_url: str, json_body: dict, session: dict, proxy: dict | None = None):
     """
     Make a JSON POST to post_url using the given session (userAgent + cookies).
     Returns (response_data, status_code, error_message).
@@ -596,6 +647,7 @@ def _do_post(post_url: str, json_body: dict, session: dict):
             cookies=cookies_dict,
             json=json_body,
             timeout=60,
+            proxies=_request_proxies(proxy),
         )
         status_code = resp.status_code
         logging.info(f"[post2] POST {post_url} → HTTP {status_code}")
