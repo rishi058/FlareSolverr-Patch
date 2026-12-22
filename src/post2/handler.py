@@ -1,20 +1,16 @@
 """
 post2/handler.py — Implements the request.post2 command for FlareSolverr.
 
-request.post2 flow:
-  1. Check db.json for a cached session for base_url.
-  2. If MISS → call _solve_and_cache() to run request.get on base_url,
-     then cache userAgent + cookies.
-  3. Make a JSON POST to base_url + post_end_point using the cached session
-     from INSIDE the container (so IP matches the one that solved the challenge).
-  4. If the POST returns 403 → evict cache, re-solve ONCE, retry POST.
-     If still 403 → return the 403 response (don't loop).
-  5. Return a rich response dict to the caller.
+request.post2 uses one route for each browser/verification/API lifecycle.
+Retryable verification failures can start a fresh lifecycle on the next configured
+route, up to three attempts total. Ambiguous target POSTs are retried only when
+the caller explicitly declares them retry_safe.
 """
 import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -34,8 +30,7 @@ import utils
 # Concurrency controls & timeouts
 # ──────────────────────────────────────────────
 # Global limit on simultaneous browser instances (configurable via env).
-# Default is 1 — Render free tier has ~512 MB RAM; one headless Chrome
-# already consumes ~200-300 MB. Set MAX_BROWSERS=2 only on larger plans.
+# Reduce MAX_BROWSERS on small instances; each Chrome needs ~200-300 MB.
 _MAX_BROWSERS = int(os.environ.get("MAX_BROWSERS", "3")) 
 _browser_semaphore = threading.Semaphore(_MAX_BROWSERS)
 
@@ -47,6 +42,7 @@ _CF_SOLVE_TIMEOUT_MS = int(os.environ.get("CF_SOLVE_TIMEOUT_MS", "180000")) # 18
 _TURNSTILE_VERIFY_TIMEOUT_SECONDS = int(
     os.environ.get("TURNSTILE_VERIFY_TIMEOUT_SECONDS", "90")
 )
+_POST2_MAX_ATTEMPTS = 3  # Initial route lifecycle plus exactly two retries.
 # Per-URL coalescing: only one inflight solve per base_url
 _url_locks: dict[str, threading.Lock] = {}
 _url_locks_guard = threading.Lock()
@@ -58,6 +54,17 @@ def _get_url_lock(base_url: str) -> threading.Lock:
         if base_url not in _url_locks:
             _url_locks[base_url] = threading.Lock()
         return _url_locks[base_url]
+
+
+class _Post2AttemptError(RuntimeError):
+    """A failed browser/verification stage, before a successful target POST."""
+
+    def __init__(self, message: str, *, retryable: bool = True,
+                 status_code: int = 0, body=None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+        self.body = body
 
 
 # ──────────────────────────────────────────────
@@ -78,14 +85,12 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
 
     base_url = req.base_url.rstrip("/") + "/"
     post_url = urljoin(base_url, req.post_endpoint)
-    # A request-specific proxy overrides the optional service-wide egress.
-    # Keep the browser, verification POST, and target POST on this same route.
-    proxy = req.proxy
-    if proxy is None and os.environ.get("POST2_OUTBOUND_PROXY_URL"):
-        proxy = {"url": os.environ["POST2_OUTBOUND_PROXY_URL"]}
-    if proxy and (not isinstance(proxy, dict) or not proxy.get("url")):
-        return _error_response("'proxy' must be an object containing a URL.", start_ts)
-    cache_key = _session_cache_key(base_url, proxy)
+    try:
+        routes = _outbound_routes(req.proxy)
+    except ValueError as exc:
+        return _error_response(str(exc), start_ts)
+    if type(req.retry_safe) is not bool:
+        return _error_response("'retry_safe' must be a boolean.", start_ts)
 
     # Parse the JSON body (accepts string or dict)
     try:
@@ -98,9 +103,78 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
 
     logging.info(f"[post2] base_url={base_url}  post_url={post_url}")
 
-    # ── Step 1: Fast path — check cache without any lock ─────────────────
+    # Prefer a previously verified route instead of starting every request on a
+    # rejected route. Ordering never allows cookies to move between routes.
+    if len(routes) > 1:
+        routes.sort(key=lambda route: db.get(_session_cache_key(base_url, route)) is None)
+
+    for attempt in range(_POST2_MAX_ATTEMPTS):
+        proxy = routes[attempt % len(routes)]
+        route_key = _session_cache_key(base_url, proxy)
+        route_label = route_key.rsplit("#proxy=", 1)[-1][:12] if proxy else "direct"
+        logging.info("[post2] Attempt %s/%s route=%s", attempt + 1, _POST2_MAX_ATTEMPTS, route_label)
+        try:
+            resp_data, status_code, error = _post_on_route(
+                base_url, post_url, json_body, req.verification, proxy,
+                retry_safe=req.retry_safe,
+            )
+            # A lost response to a mutating POST can mean it already committed.
+            # Only callers that know their operation is safe may replay it.
+            retryable = req.retry_safe and (
+                (status_code == 0 and not _permanent_transport_error(error))
+                or status_code in (500, 502, 503, 504)
+            )
+        except _Post2AttemptError as exc:
+            resp_data, status_code, error = exc.body, exc.status_code, str(exc)
+            retryable = exc.retryable
+
+        res = _post_response(resp_data, status_code, error, start_ts)
+        res.attempts = attempt + 1
+        if not retryable or attempt + 1 == _POST2_MAX_ATTEMPTS:
+            return res
+        logging.warning("[post2] Attempt %s failed (HTTP %s); retrying a fresh route lifecycle", attempt + 1, status_code)
+        time.sleep(attempt + 1)
+
+
+def _outbound_routes(explicit: dict | None) -> list:
+    """Resolve an ordered pool; invalid configuration must not fall back direct."""
+    if explicit is not None:
+        routes = [explicit]
+    elif os.environ.get("POST2_OUTBOUND_PROXY_URLS", "").strip():
+        try:
+            urls = json.loads(os.environ["POST2_OUTBOUND_PROXY_URLS"])
+        except (ValueError, TypeError):
+            raise ValueError("POST2_OUTBOUND_PROXY_URLS must be a nonempty JSON array of proxy URLs.") from None
+        if not isinstance(urls, list) or not urls or any(not isinstance(url, str) for url in urls):
+            raise ValueError("POST2_OUTBOUND_PROXY_URLS must be a nonempty JSON array of proxy URLs.")
+        routes = [{"url": url} for url in dict.fromkeys(urls)]
+    elif os.environ.get("POST2_OUTBOUND_PROXY_URL"):
+        routes = [{"url": os.environ["POST2_OUTBOUND_PROXY_URL"]}]
+    else:
+        return [None]
+
+    for route in routes:
+        if not isinstance(route, dict) or not isinstance(route.get("url"), str):
+            raise ValueError("'proxy' must be an object containing a proxy URL.")
+        try:
+            parsed = urlsplit(route["url"])
+            valid = parsed.scheme in ("http", "https", "socks5", "socks5h") and parsed.hostname
+            port = parsed.port
+        except ValueError:
+            valid, port = False, None
+        if not valid or port == 0:
+            raise ValueError("Proxy URLs require a supported scheme, hostname, and valid port.")
+        if ("username" in route) != ("password" in route):
+            raise ValueError("Proxy username and password must be supplied together.")
+    return routes
+
+
+def _post_on_route(base_url: str, post_url: str, json_body, verification: dict | None,
+                   proxy: dict | None, *, retry_safe: bool = False):
+    """One route lifecycle: at most one browser refresh, never recursive retries."""
+    cache_key = _session_cache_key(base_url, proxy)
     session = db.get(cache_key)
-    if session is None and req.verification:
+    if session is None and verification:
         # Let the API request decide whether its configured verification flow
         # is needed. A standard page-challenge solve cannot complete an
         # application-owned handshake and can time out before this API is called.
@@ -121,12 +195,7 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
                 finally:
                     _browser_semaphore.release()
                 if session is None:
-                    # Brief pause: prevents the caller from hammering the server
-                    # immediately after a Chrome crash / OOM kill.
-                    time.sleep(5)
-                    return _error_response(
-                        f"Failed to solve Cloudflare challenge for {base_url}.", start_ts
-                    )
+                    raise _Post2AttemptError("Failed to solve the browser challenge.")
 
     # ── Step 2: Make the JSON POST ────────────────────────────────────────
     resp_data, status_code, error = _do_post(post_url, json_body, session, proxy)
@@ -135,77 +204,72 @@ def cmd_request_post2(req: V1RequestBase) -> V1ResponseBase:
     # Some sites allow the initial Cloudflare page request but protect their
     # API with a second Turnstile-backed handshake. The caller describes that
     # handshake; its response cookies are cached before retrying the request.
-    verification = req.verification
-    if verification and _requires_verification(resp_data, status_code, verification):
-        logging.info(f"[post2] API verification required for {base_url}")
-        failed_cached_at = session.get("cached_at")
+    needs_verification = verification and _requires_verification(resp_data, status_code, verification)
+    if needs_verification or (status_code == 403 and retry_safe):
+        failed_session = session
         url_lock = _get_url_lock(cache_key)
         with url_lock:
             latest_session = db.get(cache_key)
-            latest_cached_at = latest_session.get("cached_at") if latest_session else None
-            if latest_session is not None and latest_cached_at != failed_cached_at:
+            # Each DB write has a unique revision, not a millisecond timestamp.
+            if latest_session is not None and latest_session != failed_session:
                 session = latest_session
             else:
+                # Compare-and-remove preserves a refresh performed by a peer.
+                db.remove_if_current(cache_key, failed_session)
                 _browser_semaphore.acquire()
                 try:
-                    session = _verify_and_cache(base_url, verification, proxy)
+                    if needs_verification:
+                        session = _verify_and_cache(base_url, verification, proxy)
+                    else:
+                        session = _solve_and_cache(base_url, proxy)
+                except _Post2AttemptError as exc:
+                    exc.status_code, exc.body = status_code, resp_data
+                    raise
                 finally:
                     _browser_semaphore.release()
 
         if session is not None:
             resp_data, status_code, error = _do_post(post_url, json_body, session, proxy)
         else:
-            res = _error_response("Browser verification failed; see service logs for details.", start_ts)
-            res.target_url_response = {
-                "status_code": status_code, "body": resp_data,
-                "error": res.message,
-            }
-            return res
+            raise _Post2AttemptError(
+                "Browser verification failed; see service logs for details.",
+                status_code=status_code, body=resp_data,
+            )
 
-    # ── Step 4: Handle remaining 403s (stale cookie) — ONE retry ─────────
-    elif status_code == 403:
-        logging.info(f"[post2] Got 403 — evicting cache and retrying once for {base_url}")
-        db.remove(cache_key)
-        url_lock = _get_url_lock(cache_key)
-        with url_lock:
-            # Re-check: another concurrent 403-retry may have already re-solved
-            session = db.get(cache_key)
-            if session is None:
-                _browser_semaphore.acquire()
-                try:
-                    session = _solve_and_cache(base_url, proxy)
-                finally:
-                    _browser_semaphore.release()
-                if session is None:
-                    time.sleep(5)
-                    return _error_response(
-                        "Got 403 and failed to refresh Cloudflare session.", start_ts
-                    )
-        resp_data, status_code, error = _do_post(post_url, json_body, session, proxy)
+        if (status_code == 403 and retry_safe) or (verification and _requires_verification(resp_data, status_code, verification)):
+            db.remove_if_current(cache_key, session)
+            raise _Post2AttemptError(
+                "Target still requires verification after refreshing the session.",
+                status_code=status_code, body=resp_data,
+            )
 
-    # ── Build response ────────────────────────────────────────────────────
-    elapsed_sec = round((time.time() * 1000 - start_ts) / 1000)
+    return resp_data, status_code, error
+
+
+def _post_response(body, status_code: int, error: str | None, start_ts: int) -> V1ResponseBase:
     res = V1ResponseBase({})
-    res.time_taken = f"{elapsed_sec} sec"
-
-    if error and status_code != 200:
-        res.status = STATUS_ERROR
-        res.message = error
-        res.target_url_response = {
-            "status_code": status_code,
-            "body": None,
-            "error": error,
-        }
-    else:
-        res.status = STATUS_OK
-        res.message = "OK"
-        res.target_url_response = {
-            "status_code": status_code,
-            "body": resp_data,
-            "error": None,
-        }
-
+    res.time_taken = f"{round((time.time() * 1000 - start_ts) / 1000)} sec"
+    successful = not error and 200 <= status_code < 300
+    res.status = STATUS_OK if successful else STATUS_ERROR
+    res.message = "OK" if successful else error or f"Target returned HTTP {status_code}."
+    res.target_url_response = {
+        "status_code": status_code, "body": body,
+        "error": None if successful else res.message,
+    }
     return res
+
+
+def _safe_error(error) -> str:
+    return re.sub(r"(?i)((?:https?|socks5h?)://)[^/@\s]+@", r"\1[REDACTED]@", str(error))
+
+
+def _permanent_transport_error(error) -> bool:
+    message = str(error or "").lower()
+    return any(marker in message for marker in (
+        "407 proxy authentication", "certificate_verify_failed", "invalidproxyurl", "invalid proxy url",
+        "err_invalid_auth_credentials", "err_proxy_auth_unsupported",
+        "err_cert_authority_invalid", "err_cert_common_name_invalid", "err_cert_date_invalid",
+    ))
 
 
 # ──────────────────────────────────────────────
@@ -257,7 +321,7 @@ def _solve_and_cache(base_url: str, proxy: dict | None = None) -> dict | None:
     CF challenge (no HTTP round-trip — works on Render / any platform).
     Persists full session data (cookies, headers incl. User-Agent)
     to db.json and returns a session dict.
-    Returns None on failure.
+    Raises a classified attempt error on browser/bootstrap failure.
 
     Uses _CF_SOLVE_TIMEOUT_MS (env: CF_SOLVE_TIMEOUT_MS, default 120 s)
     instead of the outer request's maxTimeout — CF challenges need their own
@@ -278,12 +342,18 @@ def _solve_and_cache(base_url: str, proxy: dict | None = None) -> dict | None:
         })
         res = _cmd_request_get(internal_req)
     except Exception as e:
-        logging.error(f"[post2] Error solving CF challenge for {base_url}: {e}")
-        return None
+        logging.error("[post2] Error solving CF challenge for %s: %s", base_url, _safe_error(e))
+        raise _Post2AttemptError(
+            "Browser bootstrap failed; see service logs for details.",
+            retryable=not _permanent_transport_error(e),
+        ) from e
 
     if res.status != STATUS_OK:
-        logging.error(f"[post2] CF challenge failed for {base_url}: {res.message}")
-        return None
+        logging.error("[post2] CF challenge failed for %s: %s", base_url, _safe_error(res.message))
+        raise _Post2AttemptError(
+            "Browser bootstrap failed; see service logs for details.",
+            retryable=not _permanent_transport_error(res.message),
+        )
 
     solution = res.solution
     if solution is None:
@@ -303,7 +373,7 @@ def _solve_and_cache(base_url: str, proxy: dict | None = None) -> dict | None:
     db.put(cache_key, cookies, headers)
     logging.info(f"[post2] Challenge solved for {base_url}, full session cached.")
 
-    # Return the persisted record so cached_at can distinguish this session
+    # Return the persisted record so its revision can distinguish this session
     # from a verification refresh performed by a concurrent request.
     return db.get(cache_key)
 
@@ -330,10 +400,9 @@ def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = No
     site_key = verification.get("site_key")
     token_field = verification.get("token_field")
     if not endpoint or not site_key or not token_field:
-        logging.error(
-            "[post2] verification requires endpoint, site_key, and token_field"
+        raise _Post2AttemptError(
+            "Verification requires endpoint, site_key, and token_field.", retryable=False,
         )
-        return None
 
     verify_url = urljoin(base_url, endpoint)
 
@@ -403,23 +472,26 @@ def _verify_and_cache(base_url: str, verification: dict, proxy: dict | None = No
             )
 
         if not verified:
-            logging.error(
-                "[post2] Turnstile verification failed for %s: HTTP %s body=%s",
-                base_url,
-                response_status,
-                response_data,
+            raise _Post2AttemptError(
+                f"Verification endpoint rejected the challenge (HTTP {response_status}).",
+                retryable=response_status in (403, 429) or response_status >= 500,
             )
-            return None
 
         if response_cookies is not None:
             cookies = _merge_response_cookies(cookies, response_cookies)
         session = {"cookies": cookies, "headers": {"User-Agent": user_agent}}
         db.put(_session_cache_key(base_url, proxy), session["cookies"], session["headers"])
         logging.info(f"[post2] Turnstile verification completed for {base_url}")
-        return session
+        return db.get(_session_cache_key(base_url, proxy)) or session
+    except _Post2AttemptError as exc:
+        logging.error("[post2] Turnstile verification failed for %s: %s", base_url, exc)
+        raise
     except Exception as exc:
-        logging.error(f"[post2] Turnstile verification error for {base_url}: {exc}")
-        return None
+        logging.error("[post2] Turnstile verification error for %s: %s", base_url, _safe_error(exc))
+        raise _Post2AttemptError(
+            "Browser verification failed; see service logs for details.",
+            retryable=not _permanent_transport_error(exc),
+        ) from exc
     finally:
         if driver is not None:
             try:
@@ -503,12 +575,15 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str | None:
         if state.get("response") is not None:
             return None
         if state.get("error"):
-            code = str(state["error"])
-            if not (len(code) == 6 and code.isdigit()) and code != "timeout":
-                code = "unknown"
-            raise RuntimeError(f"Turnstile widget reported error {code}")
+            raise _turnstile_error(state["error"])
         if state.get("token") and not state.get("pending"):
             return state["token"]
+        # Page-owned widgets often consume their error callback and remove the
+        # iframe, leaving no token/error in the DOM. Read only the vendor's
+        # sanitized error code, without wrapping or changing its native API.
+        native_error = _native_turnstile_error(driver)
+        if native_error:
+            raise _turnstile_error(native_error)
 
         if state.get("native"):
             native_seen = True
@@ -597,6 +672,31 @@ def _wait_for_turnstile_token(driver, site_key: str) -> str | None:
     raise TimeoutError("Timed out waiting for a Turnstile verification token")
 
 
+def _turnstile_error(code) -> _Post2AttemptError:
+    code = str(code)
+    if not (len(code) == 6 and code.isdigit()) and code != "timeout":
+        code = "unknown"
+    permanent = {"110100", "110110", "110200", "200100", "400020", "400021", "400070"}
+    return _Post2AttemptError(
+        f"Turnstile widget reported error {code}", retryable=code not in permanent,
+    )
+
+
+def _native_turnstile_error(driver) -> str | None:
+    try:
+        for entry in driver.get_log("browser"):
+            message = entry.get("message", "")
+            if "turnstile" in message.lower():
+                match = re.search(r"\bError:\s*([0-9]{6})\b", message, re.IGNORECASE)
+                if match:
+                    return match.group(1)
+    except Exception:
+        # Some WebDriver implementations do not provide browser logs. Native
+        # DOM/fetch observation and the existing polling timeout still apply.
+        pass
+    return None
+
+
 def _find_turnstile_frames(driver) -> list:
     """Find both legacy iframes and the widget's shadow-root iframe."""
     selector = 'iframe[src*="challenges.cloudflare.com"], iframe[title*="Cloudflare"]'
@@ -679,8 +779,9 @@ def _do_post(post_url: str, json_body: dict, session: dict, proxy: dict | None =
         except Exception:
             return resp.text, status_code, None
     except Exception as e:
-        logging.error(f"[post2] Request error for {post_url}: {e}")
-        return None, 0, str(e)
+        error = _safe_error(e)
+        logging.error("[post2] Request error for %s: %s", post_url, error)
+        return None, 0, error
 
 
 def _error_response(message: str, start_ts: int) -> V1ResponseBase:

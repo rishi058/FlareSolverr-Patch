@@ -62,6 +62,9 @@ class V1RequestBase(object):
     # Optional caller-supplied recipe for a Turnstile verification handshake.
     # blocked_urls: optional CDP URL patterns to filter before loading the page.
     verification: dict = None
+    # Opt in only for read-only/idempotent operations: a lost target POST may
+    # already have committed. Browser/verification retries do not need this flag.
+    retry_safe: bool = False
     # -------------------------------------------------------------------------
 
     def __init__(self, _dict):

@@ -53,14 +53,10 @@ def get_current_platform() -> str:
 
 
 def create_proxy_extension(proxy: dict) -> str:
-    parsed_url = urllib.parse.urlparse(proxy['url'])
-    scheme = parsed_url.scheme
-    host = parsed_url.hostname
-    port = parsed_url.port
+    scheme, host, port = get_proxy_server_details(proxy['url'])
     username = proxy['username']
     password = proxy['password']
-    manifest_json = """
-    {
+    manifest_json = json.dumps({
         "version": "1.0.0",
         "manifest_version": 3,
         "name": "Chrome Proxy",
@@ -71,52 +67,41 @@ def create_proxy_extension(proxy: dict) -> str:
             "webRequest",
             "webRequestAuthProvider"
         ],
-        "host_permissions": [
-          "<all_urls>"
-        ],
-        "background": {
-          "service_worker": "background.js"
-        },
+        "host_permissions": ["<all_urls>"],
+        "background": {"service_worker": "background.js"},
         "minimum_chrome_version": "76.0.0"
-    }
-    """
+    })
 
     background_js = """
-    var config = {
-        mode: "fixed_servers",
-        rules: {
-            singleProxy: {
-                scheme: "%s",
-                host: "%s",
-                port: %d
-            },
-            bypassList: ["localhost"]
-        }
-    };
+    var config = %s;
 
     chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
 
-    function callbackFn(details) {
-        return {
+    function callbackFn(details, callback) {
+        if (!details.isProxy) {
+            callback({});
+            return;
+        }
+        callback({
             authCredentials: {
-                username: "%s",
-                password: "%s"
+                username: %s,
+                password: %s
             }
-        };
+        });
     }
 
     chrome.webRequest.onAuthRequired.addListener(
         callbackFn,
         { urls: ["<all_urls>"] },
-        ['blocking']
+        ['asyncBlocking']
     );
-    """ % (
-        scheme,
-        host,
-        port,
-        username,
-        password
-    )
+    """ % (json.dumps({
+        "mode": "fixed_servers",
+        "rules": {
+            "singleProxy": {"scheme": scheme, "host": host, "port": port},
+            "bypassList": ["localhost"]
+        }
+    }), json.dumps(username), json.dumps(password))
 
     proxy_extension_dir = tempfile.mkdtemp()
 
@@ -127,6 +112,21 @@ def create_proxy_extension(proxy: dict) -> str:
         f.write(background_js)
 
     return proxy_extension_dir
+
+
+def get_proxy_server_details(proxy_url: str) -> tuple:
+    parsed_url = urllib.parse.urlparse(proxy_url)
+    scheme = parsed_url.scheme
+    host = parsed_url.hostname
+    default_ports = {"http": 80, "https": 443, "socks": 1080, "socks4": 1080, "socks5": 1080}
+    return scheme, host, parsed_url.port or default_ports.get(scheme, 80)
+
+
+def get_proxy_server_url(proxy_url: str) -> str:
+    scheme, host, port = get_proxy_server_details(proxy_url)
+    if ':' in host:
+        host = '[%s]' % host
+    return '%s://%s:%s' % (scheme, host, port)
 
 
 def get_webdriver(proxy: dict = None, page_load_strategy: str = "normal") -> WebDriver:
@@ -171,14 +171,14 @@ def get_webdriver(proxy: dict = None, page_load_strategy: str = "normal") -> Web
         options.add_argument('--user-agent=%s' % USER_AGENT)
 
     proxy_extension_dir = None
-    if proxy and all(key in proxy for key in ['url', 'username', 'password']):
-        proxy_extension_dir = create_proxy_extension(proxy)
-        options.add_argument("--disable-features=DisableLoadExtensionCommandLineSwitch")
-        options.add_argument("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
-    elif proxy and 'url' in proxy:
-        proxy_url = proxy['url']
-        logging.debug("Using webdriver proxy: %s", proxy_url)
-        options.add_argument('--proxy-server=%s' % proxy_url)
+    if proxy and 'url' in proxy:
+        proxy_server_url = get_proxy_server_url(proxy['url'])
+        logging.debug("Using webdriver proxy: %s", proxy_server_url)
+        options.add_argument('--proxy-server=%s' % proxy_server_url)
+        if all(key in proxy for key in ['username', 'password']):
+            proxy_extension_dir = create_proxy_extension(proxy)
+            options.add_argument("--disable-features=DisableLoadExtensionCommandLineSwitch")
+            options.add_argument("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
 
     # Headless strategy:
     # - Windows: use UC's windows_headless mode
@@ -232,8 +232,9 @@ def get_webdriver(proxy: dict = None, page_load_strategy: str = "normal") -> Web
                            use_subprocess=use_subprocess)
     except Exception as e:
         logging.error("[utils] Error starting Chrome: %s", e)
-        # No point in continuing if we cannot retrieve the driver
-        raise e
+        if proxy_extension_dir is not None:
+            shutil.rmtree(proxy_extension_dir, ignore_errors=True)
+        raise
 
     # save the patched driver to avoid re-downloads
     if driver_exe_path is None:
@@ -244,9 +245,19 @@ def get_webdriver(proxy: dict = None, page_load_strategy: str = "normal") -> Web
 
     logging.info("[utils] WebDriver launched successfully")
 
-    # clean up proxy extension directory
     if proxy_extension_dir is not None:
-        shutil.rmtree(proxy_extension_dir)
+        original_quit = driver.quit
+
+        def quit():
+            nonlocal proxy_extension_dir
+            try:
+                return original_quit()
+            finally:
+                if proxy_extension_dir is not None:
+                    shutil.rmtree(proxy_extension_dir, ignore_errors=True)
+                    proxy_extension_dir = None
+
+        driver.quit = quit
 
     return driver
 

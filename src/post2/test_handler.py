@@ -16,6 +16,7 @@ class RequestPost2VerificationTests(unittest.TestCase):
         self.enterContext(patch.object(
             handler, "_navigate_for_verification", side_effect=lambda driver, url: driver.get(url),
         ))
+        self.enterContext(patch.object(handler.db, "remove_if_current", return_value=True))
 
     @patch.object(handler.db, "get", return_value=None)
     @patch.object(handler, "_solve_and_cache")
@@ -80,6 +81,7 @@ class RequestPost2VerificationTests(unittest.TestCase):
         response = handler.cmd_request_post2(V1RequestBase({
             "base_url": "https://protected.example/", "post_endpoint": "api/file", "post_json_body": {},
             "verification": {"trigger": {"field": "code", "equals": "VERIFY_REQUIRED"}},
+            "retry_safe": True,
         }))
 
         self.assertEqual(response.status, "ok")
@@ -354,10 +356,11 @@ class RequestPost2VerificationTests(unittest.TestCase):
         post.assert_not_called()
         db_put.assert_called_once()
 
+    @patch.object(handler.time, "sleep")
     @patch.object(handler.db, "get", return_value={"cookies": [], "headers": {}, "cached_at": 1})
     @patch.object(handler, "_verify_and_cache", return_value=None)
     @patch.object(handler, "_do_post", return_value=({"code": "VERIFY_REQUIRED"}, 403, None))
-    def test_failed_verification_is_not_reported_as_ok(self, do_post, verify, db_get):
+    def test_failed_verification_is_not_reported_as_ok(self, do_post, verify, db_get, sleep):
         response = handler.cmd_request_post2(V1RequestBase({
             "base_url": "https://protected.example/", "post_endpoint": "api/file",
             "post_json_body": {},
@@ -368,7 +371,36 @@ class RequestPost2VerificationTests(unittest.TestCase):
         self.assertEqual(response.target_url_response["status_code"], 403)
         self.assertEqual(response.target_url_response["body"], {"code": "VERIFY_REQUIRED"})
         self.assertIn("verification failed", response.message)
-        self.assertEqual(do_post.call_count, 1)
+        self.assertEqual(do_post.call_count, 3)
+        self.assertEqual(verify.call_count, 3)
+        self.assertEqual(response.attempts, 3)
+
+    def test_native_console_rejection_is_reported_without_waiting_for_dom_error(self):
+        driver = Mock()
+        driver.execute_script.return_value = {"native": True}
+        driver.get_log.return_value = [{"message": '[Cloudflare Turnstile] Error: 600010.'}]
+
+        with self.assertRaises(handler._Post2AttemptError) as caught:
+            handler._wait_for_turnstile_token(driver, "key")
+
+        self.assertTrue(caught.exception.retryable)
+        self.assertIn("600010", str(caught.exception))
+        driver.execute_script.assert_called_once()
+
+    def test_native_invalid_site_key_does_not_request_another_route(self):
+        driver = Mock()
+        driver.execute_script.return_value = {"native": True}
+        driver.get_log.return_value = [{"message": '[Cloudflare Turnstile] Error: 110100.'}]
+
+        with self.assertRaises(handler._Post2AttemptError) as caught:
+            handler._wait_for_turnstile_token(driver, "key")
+
+        self.assertFalse(caught.exception.retryable)
+
+    def test_unavailable_browser_logs_do_not_break_native_verification(self):
+        driver = Mock()
+        driver.get_log.side_effect = NotImplementedError
+        self.assertIsNone(handler._native_turnstile_error(driver))
 
     @patch.object(handler.db, "get")
     @patch.object(handler, "_verify_and_cache")

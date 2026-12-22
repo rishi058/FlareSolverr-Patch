@@ -152,12 +152,27 @@ the caller's recipe, not hardcoded provider logic in this service.
   API-scoped cookies are collected as well
   as homepage cookies, including HttpOnly cookies with `Path=/api`.
 - Successful verification caches the session, then retries the original POST.
-  Concurrent requests can reuse a session refreshed by another request.
-- Without a recipe, or for a nonmatching `403`, the standard Cloudflare
-  bootstrap/retry path remains available.
-- The cache has **no proactive expiry scheduler or automatic proxy rotation**.
-  An expired/rejected session is refreshed when the target requests verification.
-  A fixed VPN slot can change IP on failover; old cookies may then be rejected.
+  Concurrent requests can reuse a session refreshed by another request. Cache
+  writes have unique revisions, and conditional eviction cannot delete a newer
+  session when a delayed request rejects an older one.
+- Without a recipe, a cold session uses the standard Cloudflare bootstrap. A
+  nonmatching target `403` is replayed after bootstrap only when `retry_safe` is
+  `true`; it must not silently repeat a potentially mutating operation.
+- Retryable browser/verification failures allow **two automatic retries: three
+  route lifecycles maximum**, with one- and two-second pauses. A configured proxy
+  pool advances to another route; a singleton retries that same route. Each
+  lifecycle uses one proxy for its browser, verification, and target requests.
+- Transient target POST transport failures and HTTP `500/502/503/504` are retried
+  only with `retry_safe: true`. This is appropriate for read-only metadata or
+  idempotent operations, not arbitrary writes: a lost response can mean a POST
+  already committed. Successful empty bodies and permanent provider/input errors
+  do not cause retries. Proxy-authentication and certificate errors fail fast.
+- Native Turnstile console errors are reported promptly instead of waiting for a
+  token from a widget that already failed. Invalid site keys/domain configuration
+  fail without retrying; transient challenge failures can try another route.
+- There is **no proactive expiry scheduler or VPN control-plane discovery**.
+  Expired/rejected sessions refresh on demand. A fixed VPN slot can change IP;
+  old cookies may then be rejected even though its proxy URL did not change.
 
 **Additional fields**
 
@@ -168,6 +183,7 @@ the caller's recipe, not hardcoded provider logic in this service.
 | `post_json_body` | dict \| string | ✅ | JSON body for the POST — either a dict or a JSON-encoded string |
 | `verification` | object | No | Optional verification recipe described below |
 | `proxy` | object | No | Forward proxy used for browser, verification, and target requests |
+| `retry_safe` | boolean | No | Default `false`; allow replay after an ambiguous target POST transport failure or transient server error only for read-only/idempotent operations |
 
 **Request**
 ```json
@@ -187,6 +203,7 @@ the caller's recipe, not hardcoded provider logic in this service.
   "base_url": "https://teraboxdl.site/",
   "post_endpoint": "api/proxy",
   "post_json_body": {"url": "https://www.terabox.com/s/1example"},
+  "retry_safe": true,
   "verification": {
     "trigger": {
       "status_code": 403,
@@ -230,6 +247,7 @@ verification widget.
   "endTimestamp":   1720000003000,
   "version": "3.x.x",
   "time_taken": "3 sec",
+  "attempts": 1,
   "target_url_response": {
     "status_code": 200,
     "body": { "result": "..." },
@@ -244,6 +262,7 @@ verification widget.
   "status": "error",
   "message": "Browser verification failed; see service logs for details.",
   "time_taken": "5 sec",
+  "attempts": 3,
   "target_url_response": {
     "status_code": 403,
     "body": {"code": "CHALLENGE_REQUIRED", "error": "Verification required"},
@@ -277,11 +296,28 @@ Supply this as `proxy`, or configure the `request.post2` runtime default:
 POST2_OUTBOUND_PROXY_URL=https://vpn-sticky-1:<URL_ENCODED_RELAY_KEY>@forward-proxy.141.148.151.172.sslip.io:443
 ```
 
+For automatic failover, set **`POST2_OUTBOUND_PROXY_URLS`** to a JSON array of
+public forward-proxy URLs in the service's runtime secrets:
+
+```text
+POST2_OUTBOUND_PROXY_URLS=["https://vpn-sticky-1:<URL_ENCODED_RELAY_KEY>@forward-proxy.141.148.151.172.sslip.io:443","https://vpn-sticky-2:<URL_ENCODED_RELAY_KEY>@forward-proxy.141.148.151.172.sslip.io:443","https://vpn-sticky-3:<URL_ENCODED_RELAY_KEY>@forward-proxy.141.148.151.172.sslip.io:443"]
+```
+
+Prefer at least three healthy routes with distinct observed exits. The proxy
+inventory can help choose them, but different sticky slots may share an exit and
+their health does not establish that the destination will accept them. The solver
+does not hardcode VPN slot names, read the VPN service's private network, or rotate
+a proxy during verification. A previously cached route is preferred on subsequent
+requests; cookies never move to another route. An invalid or empty JSON array
+fails closed, rather than silently using direct VPS egress.
+
 Keep real credentials in runtime secrets, not source, examples, or build-time
 arguments. Incoming request bodies are logged, so server-side proxy configuration
 is preferable when it avoids sending credentials in each request.
 
-An explicit request proxy takes precedence. The legacy `PROXY_URL` controller
+Precedence is explicit request `proxy`, then `POST2_OUTBOUND_PROXY_URLS`, then
+`POST2_OUTBOUND_PROXY_URL`, then direct if none is configured. An explicit request
+proxy is a singleton and disables pool selection for that request. The legacy `PROXY_URL` controller
 setting can also populate a missing request proxy before `request.post2` runs;
 avoid conflicting global settings. Remove old explicit
 `socks5h://vpn-pool:...` overrides when switching to the public endpoint.
@@ -292,28 +328,54 @@ service's Docker network. The hosted `/vpn-sticky-N/fetch` API is a fetch relay,
 not a browser forward proxy. Its CONNECT hostname, authentication, and TLS setup
 are documented in the [proxy-service README](https://github.com/rishi058/proxy-service#https-forward-proxy-for-chromium-and-curl).
 
-Pin the route while its verified session is in use. Round-robin selection,
-cookie-expiry-based rotation, and choosing another healthy sticky slot on failure
-are **not implemented automatically** by this patch. Do not use per-request
-rotation and assume existing verification cookies will remain valid.
+Chromium receives a credential-free `--proxy-server` before launch, so an
+authenticated proxy cannot temporarily fall back to direct egress while its auth
+extension starts. The Manifest V3 extension uses asynchronous authentication and
+stays on disk until the browser quits. Proxy credentials are not supplied to an
+origin server's HTTP-auth challenge.
+
+Keep the selected sticky route stable while its verified session is in use. The
+pool is an explicit configured list, not a health/IP-reputation oracle. Automatic
+round-robin or cookie-expiry-based VPN rotation is not implemented. Do not use
+per-connection rotation and assume existing verification cookies remain valid.
 
 ### Validation and current limitations
 
-- `python -m unittest src.post2.test_handler -v` with `PYTHONPATH=src`: 25 tests
-  passed for the API-first/navigation change.
-- An isolated ARM64 VPS run using the public HTTPS sticky proxy retrieved two
-  share links with HTTP 200, `errno: 0`, and one reused verification session.
-- Public HTTPS proxy authentication, fixed egress, and Chromium connectivity were
-  tested separately; these do not guarantee destination verification succeeds.
-- After deploying `fda8f67`, the bot-facing API retest on 2026-12-21 still failed:
-  its browser/WebDriver connection hit a 120-second read timeout during
-  verification. The non-blocking navigation hotfix addresses that implicit wait.
-  A production-equivalent warmed-browser test subsequently retrieved metadata,
-  but another fresh-browser attempt timed out waiting for verification.
-  **Production TeraBox scraping is not confirmed consistently resolved.**
+- `PYTHONPATH=src python -m unittest src.post2.test_handler src.post2.test_retries
+  src.post2.test_db src.test_utils_proxy -v`: 52 focused tests passed.
+- A failing VPS run exposed different exits: Python used the configured VPN while
+  the fresh browser's first navigation used direct VPS egress. An uninstrumented
+  native challenge also logged `600010` and a tunnel error. `600010` is a generic
+  challenge failure, not proof that a particular IP is flagged.
+- After correcting startup routing and Manifest V3 authentication, three fresh
+  ARM64 VPS browsers on separate sticky routes each matched Python's observed
+  egress. This checks routing, not destination acceptance.
+- In a disposable VPS HTTP-server test, an injected unavailable first proxy
+  failed, then real metadata retrieval succeeded on attempt 2 in 28.88 seconds.
+  The second share link reused the verified route on attempt 1 in 2.13 seconds.
+  Both returned target HTTP 200, `errno: 0`, and download/stream URLs.
+- A final-candidate repeat of that unavailable-proxy test succeeded on attempt 2
+  in 35.92 seconds, followed by a cached success in 2.20 seconds.
+- An all-unavailable pool stopped after exactly 3 attempts, returned an error,
+  and did not fall back to direct traffic.
+- A separately injected native `600010` rejection on the first route recovered
+  using real browser verification on the next route: metadata in 32.93 seconds,
+  then the second share link using the cached route in 2.78 seconds. The injected
+  failure tests recovery behavior; it is not a claim that an exit was flagged.
+- These candidate-code checks used isolated containers and a separate session
+  database. They did not overwrite or restart the production application.
+
+These changes address confirmed routing/authentication defects and add bounded
+recovery. They do **not** guarantee that Cloudflare accepts every browser or VPN
+exit. Deploy the changed service and configure the pool before expecting the new
+behavior from the production endpoint. The bot's read-only metadata request also
+sets `retry_safe: true`; deploy that caller change for target-transport failover.
 
 The document wait and widget polling limits are stage-specific, not a global
-deadline. WebDriver startup/CDP commands have separate connection timeouts. A
+deadline, and `request.post2` does not currently apply the common `maxTimeout`
+field as an end-to-end budget. Up to three attempts can take several minutes;
+set the caller/reverse-proxy read timeout accordingly. WebDriver startup/CDP
+commands have separate connection timeouts. A
 healthy `/health` endpoint does not prove that a verification browser is working.
 Keep certificate verification enabled; investigate proxy TLS and destination
 challenge failures as separate stages.

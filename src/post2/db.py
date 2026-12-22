@@ -9,6 +9,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 
 # Allow overriding the path via env var so it can be mounted as a volume
 # Default to /config which is the writable Docker volume mount point
@@ -56,6 +57,7 @@ def put(base_url: str, cookies: list, headers: dict) -> None:
             "cookies": cookies,
             "headers": headers,
             "cached_at": int(time.time() * 1000),
+            "revision": uuid.uuid4().hex,
         }
         _save(db)
     logging.info(f"[post2/db] Cached session for {base_url}")
@@ -69,3 +71,15 @@ def remove(base_url: str) -> None:
             del db[base_url]
             _save(db)
     logging.info(f"[post2/db] Evicted session for {base_url}")
+
+
+def remove_if_current(base_url: str, rejected_session: dict) -> bool:
+    """Never let a delayed rejection evict a session another request refreshed."""
+    with _lock:
+        records = _load()
+        if base_url not in records or records[base_url] != rejected_session:
+            return False
+        del records[base_url]
+        _save(records)
+    logging.info("[post2/db] Evicted rejected session for %s", base_url)
+    return True

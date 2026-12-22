@@ -10,6 +10,8 @@ services:
       - LOG_FILE=${LOG_FILE:-none}
       - LOG_HTML=${LOG_HTML:-false}
       - CAPTCHA_SOLVER=${CAPTCHA_SOLVER:-none}
+      - POST2_OUTBOUND_PROXY_URL=${POST2_OUTBOUND_PROXY_URL:-}
+      - POST2_OUTBOUND_PROXY_URLS=${POST2_OUTBOUND_PROXY_URLS:-}
       - TZ=Asia/Kolkata
     ports:
       - "${PORT:-8191}:8191"
